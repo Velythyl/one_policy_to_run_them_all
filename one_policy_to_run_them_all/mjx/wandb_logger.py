@@ -130,7 +130,7 @@ def build_config(a, robots, eval_robots, deviations, warp_ffi, gpu, steps_per_it
     heldout = [r for r in TRAIN_16 if r not in robots]
     loo = {"loo_heldout": ",".join(heldout)} if heldout else {}
     return {
-        "model": {"model_name": "urma", "model_shorthand": "URMA"},
+        "model": {"model_name": getattr(a, "model", "urma"), "model_shorthand": {"modumorph": "ModuMorph"}.get(getattr(a, "model", "urma"), "URMA")},
         # None = key ABSENT, as in ModuMorph's runs: wandb's {"config.x": null} filter (runselector) matches a missing
         # key but not a stored null; the downloader then writes "<key>:None" like for ModuMorph runs
         "vma": {k: v for k, v in (("add_gt_bodies", gt), ("add_vma_latents", lat), ("add_nonbodyinfo", nonbody),

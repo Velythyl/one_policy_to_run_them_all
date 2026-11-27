@@ -30,6 +30,7 @@ from flax import struct
 from mujoco import mjx
 
 from one_policy_to_run_them_all.context import limb_context as lc
+from one_policy_to_run_them_all.mjx import modumorph_tokens as mmt
 
 
 def configure_warp_ffi():
@@ -249,6 +250,7 @@ class MJXRobotEnv:
     # substep_mult k (timestep/k, k x substeps), robots [only apply to these robot names]
     physics_overrides: str = ""
     impratio_adapt_mu0: float = 0.0  # >0: per-world impratio lowered for DR friction mu < mu0 (see _model_for_all)
+    obs_mode: str = "urma"  # urma | modumorph (per-limb tokens, mjx/modumorph_tokens.py)
 
     def __post_init__(self):
         sp, c = self.spec, self.spec.cfg
@@ -384,6 +386,9 @@ class MJXRobotEnv:
         R = P["reward"]
         self.R = R
         self.init_dr = self._default_dr()
+        assert self.obs_mode in ("urma", "modumorph"), self.obs_mode
+        if self.obs_mode == "modumorph":
+            self.mm_tokens = mmt.build_tokens(self)
 
     # ------------------------------------------------------------------ domain randomisation
     def _default_dr(self):
@@ -701,6 +706,7 @@ class MJXRobotEnv:
         grav = R.T @ jnp.array([0.0, 0.0, -1.0]) + jax.random.uniform(k[3], (3,), minval=-N["gravity_vector_noise"], maxval=N["gravity_vector_noise"])
         mv = 0.0  # missing_value
         jmask = jax.random.uniform(k[4], (self.n,)) < D["dynamic_dropout_chance"]
+        jp_raw, jv_raw = jp, jv
         jp, jv, pa = (jnp.where(jmask, mv, x) for x in (jp, jv, current_action))
         if self.foot_obs_mode == "live":
             fc = foot_contact.astype(jnp.float32)
@@ -716,6 +722,13 @@ class MJXRobotEnv:
         height = jnp.clip(d.qpos[2:3] / (2 * self.robot_height / 2) - 1.0, -1.0, 1.0)
         g_policy = jnp.concatenate([angn, goal, grav, gvec])
         g_critic = jnp.concatenate([lin, angn, goal, grav, height, gvec])
+        if self.obs_mode == "modumorph":
+            lo, hi = dr.seen_range[self.jnt_idx][:, 0], dr.seen_range[self.jnt_idx][:, 1]
+            q = jp_raw + dr.seen_nominal
+            span = hi - lo
+            qn = jnp.where(span > 1e-6, (q - lo) / jnp.where(span > 1e-6, span, 1.0), 0.5 + jp_raw / 4.6)
+            qn = jnp.where(jmask, mv, qn)
+            return mmt.observation(self, d, dr, goal, qn, jv, pa, fstate, jd, fd, gvec)
         return {"jd": jd, "js": jstate, "fd": fd, "fs": fstate, "gp": g_policy, "gc": g_critic}
 
     # ------------------------------------------------------------------ reward

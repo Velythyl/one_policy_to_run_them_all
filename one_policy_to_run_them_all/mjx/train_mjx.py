@@ -46,6 +46,7 @@ def _load(name, path):
 
 Policy = _load("urma_policy", PPO_DIR / "policy.py").Policy
 Critic = _load("urma_critic", PPO_DIR / "critic.py").Critic
+_mm = _load("modumorph_model", PPO_DIR / "modumorph.py")
 
 
 def parse():
@@ -69,6 +70,8 @@ def parse():
     p.add_argument("--entropy_coef", type=float, default=0.0)
     p.add_argument("--max_grad_norm", type=float, default=5.0)
     p.add_argument("--context_arm", default="urma")
+    p.add_argument("--model", default="urma", choices=["urma", "modumorph"],
+                   help="actor/critic architecture; modumorph = per-limb tokens (mjx/MODUMORPH_PORT.md)")
     p.add_argument("--latent_dir", default="")
     p.add_argument("--impl", default="warp")
     p.add_argument("--model_variant", default="native")
@@ -145,7 +148,8 @@ def main():
     GROUPED = a.group_size > 0
     assert GROUPED or len(set(Ns)) == 1, "--nr_envs_override needs --group_size > 0"
     mk_env = lambda r, n, ev=False: MJXRobotEnv(load_spec(r), context_arm=a.context_arm, latent_dir=a.latent_dir, impl=a.impl,
-                        nr_envs_per_type=n, model_variant=a.model_variant, eval_mode=ev, contacts_per_env=a.contacts_per_env, solimp_dmax_clamp=a.solimp_dmax_clamp, friction_tangential_floor=a.friction_tangential_floor, physics_overrides=a.physics_overrides)
+                        nr_envs_per_type=n, model_variant=a.model_variant, eval_mode=ev, contacts_per_env=a.contacts_per_env, solimp_dmax_clamp=a.solimp_dmax_clamp, friction_tangential_floor=a.friction_tangential_floor, physics_overrides=a.physics_overrides,
+                        obs_mode=a.model)
     envs = [mk_env(r, n) for r, n in zip(robots, Ns)]
     eval_robots = robot_list(a.eval_robots)
     eval_envs = [mk_env(r, a.eval_envs, True) for r in eval_robots]
@@ -172,8 +176,12 @@ def main():
                         nr_iters, Path(__file__).resolve().parents[2], out.name)
     wlog = WandbLogger(out, wcfg, out.name, robots, eval_robots) if a.bench_iters == 0 and not a.debug_finite else None
 
-    policy = Policy(1.0, 1.0, 0.015, 1e-8, 10.0, 1e-8, 2.0)
-    critic = Critic(1.0, 0.015, 1e-8)
+    MM = a.model == "modumorph"
+    if MM:
+        policy, critic = _mm.ModuMorphPolicy(10.0, 1e-8, 2.0), _mm.ModuMorphCritic()
+    else:
+        policy = Policy(1.0, 1.0, 0.015, 1e-8, 10.0, 1e-8, 2.0)
+        critic = Critic(1.0, 0.015, 1e-8)
 
     def lr_schedule(count):
         frac = 1.0 - (count // (a.nr_minibatches * a.nr_epochs)) / nr_updates
@@ -184,8 +192,14 @@ def main():
     t0 = time.time()
     states = [jax.jit(partial(e.batch_reset, nr_envs=n_))(k) for e, k, n_ in zip(envs, ke, Ns)]
     o0 = states[0].obs
-    pparams = policy.init(kp, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gp"][:2])
-    cparams = critic.init(kc, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gc"][:2])
+    if MM:
+        pparams = policy.init(kp, o0["ls"][:2], o0["lc"][:2], o0["jtok"][:2])
+        cparams = critic.init(kc, o0["ls"][:2], o0["lc"][:2])
+    else:
+        pparams = policy.init(kp, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gp"][:2])
+        cparams = critic.init(kc, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gc"][:2])
+    print(json.dumps({"model": a.model, "policy_params": int(sum(x.size for x in jax.tree_util.tree_leaves(pparams))),
+                      "critic_params": int(sum(x.size for x in jax.tree_util.tree_leaves(cparams)))}), flush=True)
     tx = lambda: optax.chain(optax.clip_by_global_norm(a.max_grad_norm), optax.inject_hyperparams(optax.adam)(learning_rate=lr_schedule))
     pstate = TrainState.create(apply_fn=policy.apply, params=pparams, tx=tx())
     cstate = TrainState.create(apply_fn=critic.apply, params=cparams, tx=tx())
@@ -207,9 +221,13 @@ def main():
         print(f"resumed from iter {start_iter}", flush=True)
 
     def pol(params, o):
+        if MM:
+            return policy.apply(params, o["ls"], o["lc"], o["jtok"])
         return policy.apply(params, o["jd"], o["js"], o["fd"], o["fs"], o["gp"])
 
     def val(params, o):
+        if MM:
+            return critic.apply(params, o["ls"], o["lc"]).squeeze(-1)
         return critic.apply(params, o["jd"], o["js"], o["fd"], o["fs"], o["gc"]).squeeze(-1)
 
     def rollout(pstate, cstate, states, key, racc):
