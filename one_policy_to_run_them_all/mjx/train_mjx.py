@@ -178,7 +178,7 @@ def main():
 
     MM = a.model == "modumorph"
     if MM:
-        policy, critic = _mm.ModuMorphPolicy(10.0, 1e-8, 2.0), _mm.ModuMorphCritic()
+        raise SystemExit("--model modumorph moved to mjx/train_modumorph.py (ModuMorph's own PPO recipe, MODUMORPH_PORT.md)")
     else:
         policy = Policy(1.0, 1.0, 0.015, 1e-8, 10.0, 1e-8, 2.0)
         critic = Critic(1.0, 0.015, 1e-8)

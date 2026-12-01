@@ -364,8 +364,10 @@ class MJXRobotEnv:
         self.robot_height = float(self.robot_dims[2])
         self.limb_bodies = np.asarray(ctx["limb_bodies"], dtype=int)
         self.latents = None
+        self.mm_latents_raw = None
         if lc.is_latent_arm(self.context_arm):
             lat = lc.load_latents(self.latent_dir, self.context_arm, sp.name, m)
+            self.mm_latents_raw = lat
             # per-joint lookup (Unimals, campaign 6): latent files keyed "joint:<joint name>" give each hinge its own
             # latent (Unimal scans are segmented per joint; 2 hinges can share one body). URMA robots: per body.
             jkeys = ["joint:" + jn for jn in c["joint_names"]]
@@ -388,6 +390,8 @@ class MJXRobotEnv:
         self.init_dr = self._default_dr()
         assert self.obs_mode in ("urma", "modumorph"), self.obs_mode
         if self.obs_mode == "modumorph":
+            assert self.context_arm in mmt.MM_ARM, f"modumorph obs: context_arm must be one of {list(mmt.MM_ARM)}"
+            self.mm_arm = mmt.MM_ARM[self.context_arm]
             self.mm_tokens = mmt.build_tokens(self)
 
     # ------------------------------------------------------------------ domain randomisation
@@ -553,6 +557,25 @@ class MJXRobotEnv:
                           dof_frictionloss=dof_frictionloss, jnt_stiffness=jnt_stiffness, opt=opt)
 
     # ------------------------------------------------------------------ context
+    def mm_fields(self, dr: DR):
+        """Per-joint ModuMorph context fields (ModuMorph field definitions + min-max bounds, limb_context), D fields from the
+        DR-seen values as in descriptions(); plus the normalised seen trunk mass (trunk token)."""
+        B = lc.modumorph_bounds()
+
+        def mm(name, x):
+            lo, hi = (jnp.asarray(v, jnp.float32) for v in B[name])
+            return -1.0 * (lo != hi) + 2.0 * (x - lo) / (hi - lo + 1e-8)
+        f = {k: jnp.asarray(self.ctx_fields[k], jnp.float32) for k in
+             ("body_pos", "body_ipos", "body_iquat", "geom_quat", "body_shape", "body_mass", "jnt_pos", "joint_axis")}
+        f["joint_range"] = mm("joint_range", dr.seen_range[self.jnt_idx])
+        f["gear"] = mm("gear", dr.seen_torque.reshape(self.n, 1))
+        # jnt_pos: the URMA-refit bounds are degenerate (every URMA joint sits at its body origin: lo = hi = 0 -> Unimal
+        # offsets / 1e-8 = 1e7). Use ModuMorph's own jnt_pos bounds (agent.py joint_context, fit on Unimals) on the raw value.
+        lo, hi = jnp.array([-0.05, -0.05, 0.0]), jnp.array([0.05, 0.05, 0.05])
+        raw = jnp.asarray(self.mj_model.jnt_pos[1 + self.jnt_idx], jnp.float32)
+        f["jnt_pos"] = -1.0 * (lo != hi) + 2.0 * (raw - lo) / (hi - lo + 1e-8)
+        return f, mm("body_mass", jnp.reshape(dr.seen_trunk_mass, (1,)))
+
     def descriptions(self, dr: DR):
         """limb_context.compute_name_to_description_vector, with K-geometry at the nominal pose and
         the DR-dependent fields (seen nominal/range, D, gains, mass) from this env's DR state."""
@@ -728,7 +751,8 @@ class MJXRobotEnv:
             span = hi - lo
             qn = jnp.where(span > 1e-6, (q - lo) / jnp.where(span > 1e-6, span, 1.0), 0.5 + jp_raw / 4.6)
             qn = jnp.where(jmask, mv, qn)
-            return mmt.observation(self, d, dr, goal, qn, jv, pa, fstate, jd, fd, gvec)
+            f, trunk_mass = self.mm_fields(dr)
+            return mmt.observation(self, d, f, trunk_mass, goal, qn, jv)
         return {"jd": jd, "js": jstate, "fd": fd, "fs": fstate, "gp": g_policy, "gc": g_critic}
 
     # ------------------------------------------------------------------ reward
