@@ -17,6 +17,7 @@ Inputs (leading batch dims arbitrary):
 Proprioceptive input = concat(ls, lc) (ModuMorph keeps the morphology fields in the proprioceptive obs too).
 """
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +36,17 @@ HN_CONTEXT_LAYER_NUM = 1
 LINEAR_CONTEXT_LAYER = 2
 MAX_LIMBS = 32
 J_SLOTS = 2
+# Matmul input dtype (env MODUMORPH_DTYPE): float32 (default) or bfloat16. Accumulation and every activation stay float32
+# (preferred_element_type); LayerNorm/softmax in float32. bfloat16 = tensor-core throughput only.
+MM_DT = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}[os.environ.get("MODUMORPH_DTYPE", "float32")]
+
+
+def mm(x, k):
+    return jnp.matmul(x.astype(MM_DT), k.astype(MM_DT), preferred_element_type=jnp.float32)
+
+
+def es(spec, a, b):
+    return jnp.einsum(spec, a.astype(MM_DT), b.astype(MM_DT), preferred_element_type=jnp.float32)
 
 
 def _uniform(r):
@@ -54,7 +66,7 @@ class TorchDense(nn.Module):
         fan_in = x.shape[-1]
         k = self.param("kernel", _torch_kernel, (fan_in, self.features))
         b = self.param("bias", _uniform(1.0 / math.sqrt(fan_in)), (self.features,))
-        return x @ k + b
+        return mm(x, k) + b
 
 
 class CustomDense(nn.Module):
@@ -66,7 +78,7 @@ class CustomDense(nn.Module):
     def __call__(self, x):
         k = self.param("kernel", self.kernel_init, (x.shape[-1], self.features))
         b = self.param("bias", self.bias_init, (self.features,))
-        return x @ k + b
+        return mm(x, k) + b
 
 
 class MultiheadAttention(nn.Module):
@@ -79,17 +91,17 @@ class MultiheadAttention(nn.Module):
         d, h = self.d_model, self.nhead
         w_in = self.param("in_proj_weight", nn.initializers.xavier_uniform(), (d, 3 * d))
         b_in = self.param("in_proj_bias", nn.initializers.zeros, (3 * d,))
-        q = q @ w_in[:, :d] + b_in[:d]
-        k = k @ w_in[:, d:2 * d] + b_in[d:2 * d]
-        v = v @ w_in[:, 2 * d:] + b_in[2 * d:]
+        q = mm(q, w_in[:, :d]) + b_in[:d]
+        k = mm(k, w_in[:, d:2 * d]) + b_in[d:2 * d]
+        v = mm(v, w_in[:, 2 * d:]) + b_in[2 * d:]
         split = lambda x: x.reshape(x.shape[:-1] + (h, d // h))
         q, k, v = split(q), split(k), split(v)
-        att = jnp.einsum("...qhd,...khd->...hqk", q, k) / math.sqrt(d // h)
+        att = es("...qhd,...khd->...hqk", q, k) / math.sqrt(d // h)
         att = jax.nn.softmax(att, axis=-1)
-        o = jnp.einsum("...hqk,...khd->...qhd", att, v).reshape(v.shape[:-2] + (d,))
+        o = es("...hqk,...khd->...qhd", att, v).reshape(v.shape[:-2] + (d,))
         w_out = self.param("out_proj_kernel", _torch_kernel, (d, d))
         b_out = self.param("out_proj_bias", nn.initializers.zeros, (d,))
-        return o @ w_out + b_out
+        return mm(o, w_out) + b_out
 
 
 class FixedAttentionLayer(nn.Module):
@@ -128,7 +140,7 @@ class ModuMorphNet(nn.Module):
         # hypernet limb embedding
         ew = CustomDense(P * D_MODEL, nn.initializers.zeros, _uniform(EMBED_INIT), name="hnet_embed_weight")(ch)
         eb = CustomDense(D_MODEL, nn.initializers.zeros, nn.initializers.zeros, name="hnet_embed_bias")(ch)
-        x = jnp.einsum("...lp,...lpd->...ld", proprio, ew.reshape(ew.shape[:-1] + (P, D_MODEL))) + eb
+        x = es("...lp,...lpd->...ld", proprio, ew.reshape(ew.shape[:-1] + (P, D_MODEL))) + eb
         x = x * math.sqrt(D_MODEL)
         pe = self.param("pos_embedding", nn.initializers.normal(1.0), (MAX_LIMBS, D_MODEL))
         x = x + pe[:L]
@@ -137,7 +149,7 @@ class ModuMorphNet(nn.Module):
         # hypernet decoder (single layer)
         dw = CustomDense(D_MODEL * self.out_dim, nn.initializers.zeros, _uniform(DECODER_INIT), name="hnet_decoder_weight_0")(ch)
         db = CustomDense(self.out_dim, nn.initializers.zeros, nn.initializers.zeros, name="hnet_decoder_bias_0")(ch)
-        return jnp.einsum("...ld,...ldo->...lo", x, dw.reshape(dw.shape[:-1] + (D_MODEL, self.out_dim))) + db
+        return es("...ld,...ldo->...lo", x, dw.reshape(dw.shape[:-1] + (D_MODEL, self.out_dim))) + db
 
 
 class ModuMorphPolicy(nn.Module):
