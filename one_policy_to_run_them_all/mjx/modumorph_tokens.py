@@ -98,6 +98,24 @@ def build_tokens(env):
                 parent=parent, trunk=trunk, lat=lat, jtok=(joint_limb * J_SLOTS + joint_slot).astype(np.int32))
 
 
+def latent_ctx_bounds(envs):
+    """Per-dim min/max of the latents over the real limbs of these (training) robots."""
+    rows = np.concatenate([e.mm_tokens["lat"][:e.mm_tokens["L"]] for e in envs], 0)
+    return rows.min(0), rows.max(0)
+
+
+def set_latent_ctx_bounds(env, lo, hi):
+    """Context copy of the latent min-max normalised to [-1, 1] with fixed bounds (as every other ModuMorph context field);
+    the proprio copy stays raw (VecNormalize). Must be called before the env's observation is traced."""
+    tk = env.mm_tokens
+    if tk.get("lat") is None:
+        return
+    L = tk["L"]
+    lat_c = np.zeros_like(tk["lat"])
+    lat_c[:L] = -1.0 + 2.0 * (tk["lat"][:L] - lo) / (hi - lo + 1e-8)
+    tk["lat_c"] = lat_c
+
+
 def _slots(sj, x):
     """(n, w) per-joint rows -> (L_PAD, J*w), zero for empty slots."""
     x = jnp.asarray(x).reshape(x.shape[0], -1)
@@ -135,9 +153,11 @@ def observation(env, d, f, trunk_mass, goal, qn, qv):
     jp = _slots(sj, jnp.concatenate([qn[:, None], qv[:, None]] + jctx, axis=-1))
     jc = _slots(sj, jnp.concatenate(jctx, axis=-1))
     latp = [jnp.asarray(tk["lat"], jnp.float32)] if vma else []
+    # context copy of the latent: raw (ModuMorph) or min-max normalised like every other context field (set_latent_ctx_bounds)
+    latc = [jnp.asarray(tk.get("lat_c", tk["lat"]), jnp.float32)] if vma else []
     cmd = jnp.broadcast_to(goal, (L_PAD, 3))
     real = (~jnp.asarray(tk["pad"]))[:, None]
     p = jnp.concatenate([dyn] + kf + [mass] + shape + [jp] + latp + [cmd * real], axis=-1) * real
-    c = jnp.concatenate([jnp.asarray(tk["parent"], jnp.float32)[:, None]] + kf + [mass] + shape + [jc] + latp, axis=-1) * real
+    c = jnp.concatenate([jnp.asarray(tk["parent"], jnp.float32)[:, None]] + kf + [mass] + shape + [jc] + latc, axis=-1) * real
     return {"mm_p": p, "mm_c": c, "mm_pad": jnp.asarray(tk["pad"]), "mm_act_pad": jnp.asarray(tk["act_pad"]),
             "mm_jtok": jnp.asarray(tk["jtok"])}

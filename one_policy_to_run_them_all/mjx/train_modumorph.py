@@ -71,6 +71,8 @@ def parse():
     p.add_argument("--friction_tangential_floor", type=float, default=0.0)
     p.add_argument("--physics_overrides", default='{"impratio_adapt_mu0": 0.3}')
     p.add_argument("--train_set", default="")
+    p.add_argument("--latent_ctx_norm", default="raw", choices=["raw", "minmax"],
+                   help="context copy of the VME latent: raw (ModuMorph) or min-max to [-1, 1] with training-robot bounds")
     a = p.parse_args()
     a.model = "modumorph"
     return a
@@ -114,12 +116,24 @@ def main():
     ov_s = open(a.nr_envs_override[1:]).read().strip() if a.nr_envs_override.startswith("@") else a.nr_envs_override
     ovr = [(x.split("=")[0], int(x.split("=")[1])) for x in ov_s.split(",") if x]
     Ns = [next((n for pat, n in ovr if fnmatch.fnmatch(r, pat)), a.nr_envs) for r in robots]
-    mk_env = lambda r, n, ev=False: MJXRobotEnv(load_spec(r), context_arm=a.context_arm, latent_dir=a.latent_dir, impl=a.impl,
+    lat_bounds = []  # (lo, hi) once computed from the training robots
+
+    def mk_env(r, n, ev=False):
+        e = mk_env_raw(r, n, ev)
+        if lat_bounds:
+            mmt.set_latent_ctx_bounds(e, *lat_bounds[0])
+        return e
+    mk_env_raw = lambda r, n, ev=False: MJXRobotEnv(load_spec(r), context_arm=a.context_arm, latent_dir=a.latent_dir, impl=a.impl,
                                                 nr_envs_per_type=n, model_variant=a.model_variant, eval_mode=ev,
                                                 contacts_per_env=a.contacts_per_env, solimp_dmax_clamp=a.solimp_dmax_clamp,
                                                 friction_tangential_floor=a.friction_tangential_floor,
                                                 physics_overrides=a.physics_overrides, obs_mode="modumorph")
     envs = [mk_env(r, n) for r, n in zip(robots, Ns)]
+    if a.latent_ctx_norm == "minmax" and envs[0].mm_tokens.get("lat") is not None:
+        lat_bounds.append(mmt.latent_ctx_bounds(envs))
+        for e in envs:
+            mmt.set_latent_ctx_bounds(e, *lat_bounds[0])
+        print(json.dumps({"latent_ctx_bounds": [np.round(lat_bounds[0][0], 3).tolist(), np.round(lat_bounds[0][1], 3).tolist()]}), flush=True)
     eval_robots = robot_list(a.eval_robots); final_eval_robots = robot_list(a.final_eval_robots)
     eval_envs = [mk_env(r, a.eval_envs, True) for r in eval_robots]
     W = sum(Ns); batch = W * T
@@ -316,6 +330,9 @@ def main():
             for j in range(nmb):
                 idx = perm[j * a.batch_size:(j + 1) * a.batch_size]
                 new_params, new_opt, m = mb_step(params, opt, data, idx)
+                if os.environ.get("MM_DEBUG_KL") == "1":
+                    print(json.dumps({"dbg_iter": it + 1, "epoch": ep + 1, "mb": j + 1, "kl_before_step": float(m["approx_kl"]),
+                                      "grad_norm": float(m["policy_grad_norm"])}), flush=True)
                 if float(m["approx_kl"]) > KL_STOP:
                     stopped = (ep + 1, j + 1); mets.append(m); break
                 params, opt = new_params, new_opt; mets.append(m); steps += 1
