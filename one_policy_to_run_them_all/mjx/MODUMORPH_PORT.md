@@ -38,3 +38,8 @@ Reference Unimal ModuMorph run log: /network/scratch/c/charlie.gauthier/modumorp
    ModuMorph's [0, 32].
 5. Limbs = trunk + bodies with controlled joints (identical to ModuMorph for Unimals, where every body is jointed).
 6. Evaluation = the URMA rows' protocol (stochastic policy, first episode per env, 50 envs), with frozen obs statistics.
+7. (2026-12-02, fix for the latent-arm collapse) `--latent_ctx_norm minmax`: the CONTEXT copy of the VME latent is min-max
+   normalised to [-1, 1] with bounds from the training robots, like every other context field (ModuMorph appends the raw
+   z-scored latent; ours reach |x| 18 for VME*). With raw latents, 5/12 latent seeds hit the KL early stop after one minibatch
+   from iteration 1 on (campaign 8); with minmax the same seeds take 128/128 steps at KL 0.010-0.018 (A/B in
+   /network/scratch/c/charlie.gauthier/urma_context/mjx/modumorph/fix9). Proprio copy stays raw (VecNormalize).
