@@ -251,6 +251,7 @@ class MJXRobotEnv:
     physics_overrides: str = ""
     impratio_adapt_mu0: float = 0.0  # >0: per-world impratio lowered for DR friction mu < mu0 (see _model_for_all)
     obs_mode: str = "urma"  # urma | modumorph (per-limb tokens, mjx/modumorph_tokens.py)
+    curriculum_scale: float = 1.0  # multiplies reward.curriculum_steps (per-robot-type env steps to full penalties)
 
     def __post_init__(self):
         sp, c = self.spec, self.spec.cfg
@@ -385,7 +386,8 @@ class MJXRobotEnv:
         self.joint_desc_size = self.layout.width
         self.foot_desc_size = 10
         # reward params
-        R = P["reward"]
+        R = dict(P["reward"])
+        R["curriculum_steps"] = float(R["curriculum_steps"]) * self.curriculum_scale
         self.R = R
         self.init_dr = self._default_dr()
         assert self.obs_mode in ("urma", "modumorph"), self.obs_mode

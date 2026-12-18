@@ -43,3 +43,9 @@ Reference Unimal ModuMorph run log: /network/scratch/c/charlie.gauthier/modumorp
    z-scored latent; ours reach |x| 18 for VME*). With raw latents, 5/12 latent seeds hit the KL early stop after one minibatch
    from iteration 1 on (campaign 8); with minmax the same seeds take 128/128 steps at KL 0.010-0.018 (A/B in
    /network/scratch/c/charlie.gauthier/urma_context/mjx/modumorph/fix9). Proprio copy stays raw (VecNormalize).
+8. (2026-12-18, campaign 10) `--curriculum_scale 0.03125`: URMA's reward curriculum ramps penalties in over
+   reward.curriculum_steps env steps PER ROBOT TYPE (12M-200M, sized for URMA's 3.2B-step budget), and evaluation always uses
+   the full penalties. With ModuMorph's 1e8 budget the URMA robots reached only 16% and the Unimals 1% of the penalties, so
+   campaign 9 policies scored 0.00 on every Unimal at eval (also the 4 train Unimals duplicated in the test set) while training
+   returns were 8-16. Scaling curriculum_steps by the budget ratio 1e8 / 3.2e9 gives every robot the same penalty schedule as a
+   fraction of training as the URMA c6 rows (URMA robots: full at 20% of training; Unimals: 0.31 at the end; c6: 0.32).

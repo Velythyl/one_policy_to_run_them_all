@@ -71,6 +71,9 @@ def parse():
     p.add_argument("--friction_tangential_floor", type=float, default=0.0)
     p.add_argument("--physics_overrides", default='{"impratio_adapt_mu0": 0.3}')
     p.add_argument("--train_set", default="")
+    p.add_argument("--curriculum_scale", type=float, default=1.0,
+                   help="multiplies each robot's reward.curriculum_steps (12M-200M, sized for URMA's 3.2B-step budget); ModuMorph's "
+                        "1e8 budget uses 1e8 / 3.2e9 = 0.03125 so penalties ramp over the same fraction of training as the URMA c6 rows")
     p.add_argument("--latent_ctx_norm", default="raw", choices=["raw", "minmax"],
                    help="context copy of the VME latent: raw (ModuMorph) or min-max to [-1, 1] with training-robot bounds")
     a = p.parse_args()
@@ -127,7 +130,8 @@ def main():
                                                 nr_envs_per_type=n, model_variant=a.model_variant, eval_mode=ev,
                                                 contacts_per_env=a.contacts_per_env, solimp_dmax_clamp=a.solimp_dmax_clamp,
                                                 friction_tangential_floor=a.friction_tangential_floor,
-                                                physics_overrides=a.physics_overrides, obs_mode="modumorph")
+                                                physics_overrides=a.physics_overrides, obs_mode="modumorph",
+                                                curriculum_scale=a.curriculum_scale)
     envs = [mk_env(r, n) for r, n in zip(robots, Ns)]
     if a.latent_ctx_norm == "minmax" and envs[0].mm_tokens.get("lat") is not None:
         lat_bounds.append(mmt.latent_ctx_bounds(envs))
