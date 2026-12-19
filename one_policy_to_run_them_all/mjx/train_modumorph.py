@@ -79,6 +79,11 @@ def parse():
                         "tools/evaluate.py --deterministic)")
     p.add_argument("--eval_only", default="",
                    help="tag: load <out>/checkpoint.pkl, run the final eval only, write <out>/final_eval_<tag>.json, exit")
+    p.add_argument("--std", default="fixed", choices=["fixed", "learn"],
+                   help="fixed = ModuMorph default (0.9); learn = ModuMorph MODEL.ACTION_STD_FIXED False (per-action-slot log-std "
+                        "parameter, init 0 -> std 1)")
+    p.add_argument("--lr_policy", default="cosine", choices=["cosine", "constant"], help="ModuMorph PPO.LR_POLICY")
+    p.add_argument("--kl_coef", type=float, default=5.0, help="ModuMorph PPO.KL_TARGET_COEF (stop at coef * 0.01); <=0 disables")
     p.add_argument("--fast", type=int, default=0,
                    help="1 = speed-only rollout (same maths up to float rounding): robots grouped by limb count, ONE policy forward per "
                         "env step per group on the concatenated worlds, tokens trimmed to the group's max limbs (padded tokens are "
@@ -116,7 +121,7 @@ def obfilt(r, x):
 
 
 def lr_at(it, nr_iters, a):
-    lr = 0.5 * (1.0 + math.cos(math.pi * it / nr_iters)) * a.lr
+    lr = a.lr if a.lr_policy == "constant" else 0.5 * (1.0 + math.cos(math.pi * it / nr_iters)) * a.lr
     if it < a.warmup_iters:
         al = it / a.warmup_iters
         lr *= 0.1 * (1.0 - al) + al
@@ -173,6 +178,8 @@ def main():
     o0 = states[0].obs
     Fp = o0["mm_p"].shape[-1]
     params = ac.init(kp, o0["mm_p"][:2], o0["mm_c"][:2], o0["mm_pad"][:2])
+    if a.std == "learn":
+        params = {"params": params["params"], "log_std": jnp.zeros(mmt.L_PAD * MM.J_SLOTS)}
     print(json.dumps({"params": int(sum(x.size for x in jax.tree_util.tree_leaves(params))), "Fp": Fp,
                       "Fc": int(o0["mm_c"].shape[-1])}), flush=True)
     tx = optax.chain(optax.clip_by_global_norm(0.5), optax.inject_hyperparams(optax.adam)(learning_rate=a.lr, eps=1e-5))
@@ -187,12 +194,21 @@ def main():
         states = [s.replace(steps_done=jnp.full_like(s.steps_done, start_iter * T)) for s in states]
         print(f"resumed from iter {start_iter}", flush=True)
 
+    def net(params):
+        return {"params": params["params"]}
+
+    def lstd(params, n):
+        return params["log_std"][:n] if a.std == "learn" else jnp.full((n,), LOG_STD)
+
+    def logprob(act, mean, ls, live):
+        return jnp.where(live, -0.5 * ((act - mean) / jnp.exp(ls)) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - ls, 0.0).sum(-1)
+
     def policy(params, rms, o, k):
         p = obfilt(rms, o["mm_p"])
-        mean, val = ac.apply(params, p, o["mm_c"], o["mm_pad"])
-        act = mean + MM.ACTION_STD * jax.random.normal(k, mean.shape)
-        live = ~o["mm_act_pad"]
-        logp = jnp.where(live, -0.5 * ((act - mean) / MM.ACTION_STD) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - LOG_STD, 0.0).sum(-1)
+        mean, val = ac.apply(net(params), p, o["mm_c"], o["mm_pad"])
+        ls = lstd(params, mean.shape[-1])
+        act = mean + jnp.exp(ls) * jax.random.normal(k, mean.shape)
+        logp = logprob(act, mean, ls, ~o["mm_act_pad"])
         return p, act, logp, val
 
     # ------------------------------------------------------------------ grouped rollout (one jitted program per group)
@@ -214,11 +230,12 @@ def main():
         if zero_pol:
             mean = jnp.zeros((p_tr.shape[0], Lg * MM.J_SLOTS)); val = jnp.zeros(p_tr.shape[0])
         else:
-            mean, val = ac.apply(params, p_tr[:, :Lg], cat("mm_c", Lg), cat("mm_pad", Lg))
+            mean, val = ac.apply(net(params), p_tr[:, :Lg], cat("mm_c", Lg), cat("mm_pad", Lg))
         key, k = jax.random.split(key)
-        act = mean + MM.ACTION_STD * jax.random.normal(k, mean.shape)
+        ls = lstd(params, mean.shape[-1])
+        act = mean + jnp.exp(ls) * jax.random.normal(k, mean.shape)
         apad = cat("mm_act_pad", Lg * MM.J_SLOTS)
-        logp = jnp.where(~apad, -0.5 * ((act - mean) / MM.ACTION_STD) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - LOG_STD, 0.0).sum(-1)
+        logp = logprob(act, mean, ls, ~apad)
         act_tr = jnp.pad(act, ((0, 0), (0, (L_TR - Lg) * MM.J_SLOTS)))
         off = np.cumsum([0] + ns)
         out = []
@@ -232,7 +249,7 @@ def main():
         p = obfilt({"mean": rms["mean"][:L_TR], "var": rms["var"][:L_TR]}, obs["mm_p"][:, :L_TR])
         if zero_pol:
             return jnp.zeros(p.shape[0])
-        return ac.apply(params, p, obs["mm_c"][:, :L_TR], obs["mm_pad"][:, :L_TR])[1]
+        return ac.apply(net(params), p, obs["mm_c"][:, :L_TR], obs["mm_pad"][:, :L_TR])[1]
 
     def make_rollout(ix):
         genvs = [envs[i] for i in ix]
@@ -293,9 +310,9 @@ def main():
 
     # ------------------------------------------------------------------ PPO update (ModuMorph train_on_batch)
     def loss_fn(params, b):
-        mean, val = ac.apply(params, b["p"], b["c"], b["pad"])
+        mean, val = ac.apply(net(params), b["p"], b["c"], b["pad"])
         live = ~b["apad"]
-        logp = jnp.where(live, -0.5 * ((b["act"] - mean) / MM.ACTION_STD) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - LOG_STD, 0.0).sum(-1)
+        logp = logprob(b["act"], mean, lstd(params, mean.shape[-1]), live)
         ratio = jnp.exp(logp - b["logp"])
         approx_kl = (b["logp"] - logp).mean()
         s1 = ratio * b["adv"]; s2 = jnp.clip(ratio, 1 - CLIP, 1 + CLIP) * b["adv"]
@@ -340,7 +357,7 @@ def main():
                     s, k, seen, ret, ln, trk = c
                     k, ka = jax.random.split(k)
                     if a.eval_std >= 0:
-                        mean_e, _ = ac.apply(params, obfilt(rms, s.obs["mm_p"]), s.obs["mm_c"], s.obs["mm_pad"])
+                        mean_e, _ = ac.apply(net(params), obfilt(rms, s.obs["mm_p"]), s.obs["mm_c"], s.obs["mm_pad"])
                         act = mean_e + a.eval_std * jax.random.normal(ka, mean_e.shape)
                     else:
                         _, act, _, _ = policy(params, rms, s.obs, ka)
@@ -408,13 +425,13 @@ def main():
                 if os.environ.get("MM_DEBUG_KL") == "1":
                     print(json.dumps({"dbg_iter": it + 1, "epoch": ep + 1, "mb": j + 1, "kl_before_step": float(m["approx_kl"]),
                                       "grad_norm": float(m["policy_grad_norm"])}), flush=True)
-                if float(m["approx_kl"]) > KL_STOP:
+                if a.kl_coef > 0 and float(m["approx_kl"]) > a.kl_coef * 0.01:
                     stopped = (ep + 1, j + 1); mets.append(m); break
                 params, opt = new_params, new_opt; mets.append(m); steps += 1
             if stopped:
                 break
         met = {k_: float(np.mean([float(m[k_]) for m in mets])) for k_ in mets[0]}
-        met.update({"explained_var": float(ev), "std": MM.ACTION_STD, "mb_steps": steps, "kl_stop": 0 if stopped is None else 1,
+        met.update({"explained_var": float(ev), "std": float(jnp.exp(lstd(params, mmt.L_PAD * MM.J_SLOTS)).mean()), "mb_steps": steps, "kl_stop": 0 if stopped is None else 1,
                     "lr": lr_at(it, nr_iters, a), "time/rollout_s": t_r - ti, "time/update_s": time.time() - t_r,
                     "ret_rms_std": float(jnp.sqrt(ret_rms["var"]))})
         dt = time.time() - ti
