@@ -74,6 +74,17 @@ def parse():
     p.add_argument("--curriculum_scale", type=float, default=1.0,
                    help="multiplies each robot's reward.curriculum_steps (12M-200M, sized for URMA's 3.2B-step budget); ModuMorph's "
                         "1e8 budget uses 1e8 / 3.2e9 = 0.03125 so penalties ramp over the same fraction of training as the URMA c6 rows")
+    p.add_argument("--eval_std", type=float, default=-1.0,
+                   help="action std used in evaluation only (-1 = the training std 0.9; 0 = deterministic mean action, ModuMorph "
+                        "tools/evaluate.py --deterministic)")
+    p.add_argument("--eval_only", default="",
+                   help="tag: load <out>/checkpoint.pkl, run the final eval only, write <out>/final_eval_<tag>.json, exit")
+    p.add_argument("--fast", type=int, default=0,
+                   help="1 = speed-only rollout (same maths up to float rounding): robots grouped by limb count, ONE policy forward per "
+                        "env step per group on the concatenated worlds, tokens trimmed to the group's max limbs (padded tokens are "
+                        "masked keys and per-token ops, so real-token outputs are unchanged), stored batch trimmed to the training "
+                        "robots' max limbs; running obs stats still updated on the full L_PAD obs (all robots of the group before "
+                        "normalising, as ModuMorph's VecNormalize does for its whole batch)")
     p.add_argument("--latent_ctx_norm", default="raw", choices=["raw", "minmax"],
                    help="context copy of the VME latent: raw (ModuMorph) or min-max to [-1, 1] with training-robot bounds")
     a = p.parse_args()
@@ -152,7 +163,7 @@ def main():
     wcfg = build_config(a, robots, eval_robots, deviations, WARP_FFI_CONFIG, jax.devices()[0].device_kind, batch, nr_iters,
                         Path(__file__).resolve().parents[2], out.name)
     wcfg["modumorph"] = {"mm_arm": envs[0].mm_arm, "recipe": "ModuMorph PPO (yacs dump)", "batch": batch, "nr_iters": nr_iters}
-    wlog = WandbLogger(out, wcfg, out.name, robots, eval_robots) if a.bench_iters == 0 else None
+    wlog = WandbLogger(out, wcfg, out.name, robots, eval_robots) if a.bench_iters == 0 and not a.eval_only else None
 
     ac = MM.ModuMorphActorCritic()
     key = jax.random.PRNGKey(a.seed)
@@ -185,28 +196,72 @@ def main():
         return p, act, logp, val
 
     # ------------------------------------------------------------------ grouped rollout (one jitted program per group)
-    groups = [list(range(i, min(i + a.group_size, R))) for i in range(0, R, a.group_size)]
+    Ls = [e.mm_tokens["L"] for e in envs]
+    L_TR = max(Ls) if a.fast else mmt.L_PAD
+    order = sorted(range(R), key=lambda i: (Ls[i], i)) if a.fast else list(range(R))
+    groups = [order[i:i + a.group_size] for i in range(0, R, a.group_size)]
+    zero_pol = os.environ.get("MM_ZERO_POLICY") == "1"  # profiling only: env cost without the model
+    print(json.dumps({"fast": a.fast, "L_train": L_TR, "group_L": [max(Ls[i] for i in g) for g in groups]}), flush=True)
+
+    def step_fast(genvs, Lg, params, rms, ret_rms, states, rets, key):
+        """One env step for a group with one policy forward on all its worlds (tokens trimmed to Lg)."""
+        os_ = [s.obs for s in states]
+        for o in os_:
+            rms = rms_update(rms, o["mm_p"])
+        ns = [o["mm_p"].shape[0] for o in os_]
+        cat = lambda k_, L: jnp.concatenate([o[k_][:, :L] for o in os_], 0)
+        p_tr = jnp.concatenate([obfilt({"mean": rms["mean"][:L_TR], "var": rms["var"][:L_TR]}, o["mm_p"][:, :L_TR]) for o in os_], 0)
+        if zero_pol:
+            mean = jnp.zeros((p_tr.shape[0], Lg * MM.J_SLOTS)); val = jnp.zeros(p_tr.shape[0])
+        else:
+            mean, val = ac.apply(params, p_tr[:, :Lg], cat("mm_c", Lg), cat("mm_pad", Lg))
+        key, k = jax.random.split(key)
+        act = mean + MM.ACTION_STD * jax.random.normal(k, mean.shape)
+        apad = cat("mm_act_pad", Lg * MM.J_SLOTS)
+        logp = jnp.where(~apad, -0.5 * ((act - mean) / MM.ACTION_STD) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - LOG_STD, 0.0).sum(-1)
+        act_tr = jnp.pad(act, ((0, 0), (0, (L_TR - Lg) * MM.J_SLOTS)))
+        off = np.cumsum([0] + ns)
+        out = []
+        for i, (e, o) in enumerate(zip(genvs, os_)):
+            sl = slice(off[i], off[i + 1])
+            out.append(dict(p=p_tr[sl], c=o["mm_c"][:, :L_TR], pad=o["mm_pad"][:, :L_TR], apad=o["mm_act_pad"][:, :L_TR * MM.J_SLOTS],
+                            act=act_tr[sl], logp=logp[sl], val=val[sl], act_env=act[sl]))
+        return out, rms, key
+
+    def value_fast(params, rms, obs):
+        p = obfilt({"mean": rms["mean"][:L_TR], "var": rms["var"][:L_TR]}, obs["mm_p"][:, :L_TR])
+        if zero_pol:
+            return jnp.zeros(p.shape[0])
+        return ac.apply(params, p, obs["mm_c"][:, :L_TR], obs["mm_pad"][:, :L_TR])[1]
 
     def make_rollout(ix):
         genvs = [envs[i] for i in ix]
+        Lg = max(Ls[i] for i in ix)
 
         def rollout_g(params, rms, ret_rms, states, rets, key):
             def body(c, _):
                 states, rms, ret_rms, rets, key = c
                 tr_all, new_s, new_r = [], [], []
+                if a.fast:
+                    fo, rms, key = step_fast(genvs, Lg, params, rms, ret_rms, states, rets, key)
                 for i, e in enumerate(genvs):
-                    key, k = jax.random.split(key)
                     o = states[i].obs
-                    rms = rms_update(rms, o["mm_p"])
-                    p, act, logp, val = policy(params, rms, o, k)
-                    s2, info = e.batch_step(states[i], jnp.take_along_axis(act, o["mm_jtok"], axis=-1))
+                    if a.fast:
+                        f_ = fo[i]; p, act, logp, val = f_["p"], f_["act"], f_["logp"], f_["val"]
+                        s2, info = e.batch_step(states[i], jnp.take_along_axis(f_["act_env"], o["mm_jtok"], axis=-1))
+                    else:
+                        key, k = jax.random.split(key)
+                        rms = rms_update(rms, o["mm_p"])
+                        p, act, logp, val = policy(params, rms, o, k)
+                        s2, info = e.batch_step(states[i], jnp.take_along_axis(act, o["mm_jtok"], axis=-1))
                     r = info["reward"]; done = info["done"]
                     ret = rets[i] * 0.99 + r
                     ret_rms = rms_update(ret_rms, ret)
                     rn = jnp.clip(r / jnp.sqrt(ret_rms["var"] + 1e-8), -10.0, 10.0)
                     new_r.append(jnp.where(done, 0.0, ret)); new_s.append(s2)
                     trunc = done & ~info["terminated"]
-                    tr_all.append(dict(p=p, c=o["mm_c"], pad=o["mm_pad"], apad=o["mm_act_pad"], act=act, logp=logp, val=val, rew=rn,
+                    cpa = (f_["c"], f_["pad"], f_["apad"]) if a.fast else (o["mm_c"], o["mm_pad"], o["mm_act_pad"])
+                    tr_all.append(dict(p=p, c=cpa[0], pad=cpa[1], apad=cpa[2], act=act, logp=logp, val=val, rew=rn,
                                        mask=1.0 - done.astype(jnp.float32), timeout=1.0 - trunc.astype(jnp.float32),
                                        done=done, ep_ret=info["episode_return"], ep_len=info["episode_length"],
                                        eps_track=info["eps_track_perf_perc"], unstable=info["sim_unstable"].astype(jnp.float32)))
@@ -215,7 +270,7 @@ def main():
             flat, stats = [], []
             for i, (e, tr) in enumerate(zip(genvs, traj)):
                 key, k = jax.random.split(key)
-                _, _, _, nv = policy(params, rms, states[i].obs, k)
+                nv = value_fast(params, rms, states[i].obs) if a.fast else policy(params, rms, states[i].obs, k)[3]
                 val = jnp.concatenate([tr["val"], nv[None]], 0)
 
                 def f(gae, x):
@@ -284,7 +339,11 @@ def main():
                 def body(c, _, e=e):
                     s, k, seen, ret, ln, trk = c
                     k, ka = jax.random.split(k)
-                    _, act, _, _ = policy(params, rms, s.obs, ka)
+                    if a.eval_std >= 0:
+                        mean_e, _ = ac.apply(params, obfilt(rms, s.obs["mm_p"]), s.obs["mm_c"], s.obs["mm_pad"])
+                        act = mean_e + a.eval_std * jax.random.normal(ka, mean_e.shape)
+                    else:
+                        _, act, _, _ = policy(params, rms, s.obs, ka)
                     s, info = e.batch_step(s, jnp.take_along_axis(act, s.obs["mm_jtok"], axis=-1))
                     first = info["done"] & ~seen
                     ret = jnp.where(first, info["episode_return"], ret)
@@ -313,6 +372,18 @@ def main():
                          "ret_rms": jax.device_get(ret_rms), "iter": it_done, "key": jax.device_get(key), "args": vars(a)}, f)
         os.replace(tmp, ckpt)
 
+    if a.eval_only:
+        tf = time.time(); fe = {}
+        for i in range(0, len(final_eval_robots), a.eval_group_size):
+            names = final_eval_robots[i:i + a.eval_group_size]
+            fn = make_eval(names, [mk_env(r, a.eval_envs, True) for r in names])
+            kf = jax.random.fold_in(jax.random.PRNGKey(a.seed + 7919), i)
+            fe.update({r: {k_: float(v) for k_, v in d_.items()} for r, d_ in jax.device_get(fn(params, rms, kf)).items()})
+            print(json.dumps({"final_eval_done": len(fe), "of": len(final_eval_robots), "s": round(time.time() - tf, 1)}), flush=True)
+        (out / f"final_eval_{a.eval_only}.json").write_text(json.dumps({"iter": start_iter, "eval_envs": a.eval_envs, "eval_std": a.eval_std,
+                                                                     "robots": fe, "wall_s": round(time.time() - tf, 1)}, indent=1))
+        print("EVAL_ONLY DONE", flush=True)
+        return
     log = open(out / "log.jsonl", "a")
     n_run = a.bench_iters if a.bench_iters > 0 else nr_iters
     for it in range(start_iter, n_run):
