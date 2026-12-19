@@ -79,7 +79,12 @@ def parse():
                         "tools/evaluate.py --deterministic)")
     p.add_argument("--eval_only", default="",
                    help="tag: load <out>/checkpoint.pkl, run the final eval only, write <out>/final_eval_<tag>.json, exit")
-    p.add_argument("--std", default="fixed", choices=["fixed", "learn"],
+    p.add_argument("--std_init", type=float, default=1.0, help="--std learn: initial std (ModuMorph: 1.0)")
+    p.add_argument("--logstd_mult", type=float, default=1.0,
+                   help="--std learn: log_std = log(std_init) + mult * raw (Adam is scale-invariant, so mult = effective lr multiplier)")
+    p.add_argument("--std_start", type=float, default=0.9); p.add_argument("--std_end", type=float, default=0.1)
+    p.add_argument("--std_anneal_steps", type=float, default=5e8, help="--std sched: linear std_start -> std_end over these env steps")
+    p.add_argument("--std", default="fixed", choices=["fixed", "learn", "sched"],
                    help="fixed = ModuMorph default (0.9); learn = ModuMorph MODEL.ACTION_STD_FIXED False (per-action-slot log-std "
                         "parameter, init 0 -> std 1)")
     p.add_argument("--lr_policy", default="cosine", choices=["cosine", "constant"], help="ModuMorph PPO.LR_POLICY")
@@ -178,7 +183,7 @@ def main():
     o0 = states[0].obs
     Fp = o0["mm_p"].shape[-1]
     params = ac.init(kp, o0["mm_p"][:2], o0["mm_c"][:2], o0["mm_pad"][:2])
-    if a.std == "learn":
+    if a.std in ("learn", "sched"):
         params = {"params": params["params"], "log_std": jnp.zeros(mmt.L_PAD * MM.J_SLOTS)}
     print(json.dumps({"params": int(sum(x.size for x in jax.tree_util.tree_leaves(params))), "Fp": Fp,
                       "Fc": int(o0["mm_c"].shape[-1])}), flush=True)
@@ -198,7 +203,15 @@ def main():
         return {"params": params["params"]}
 
     def lstd(params, n):
-        return params["log_std"][:n] if a.std == "learn" else jnp.full((n,), LOG_STD)
+        if a.std == "learn":
+            return math.log(a.std_init) + a.logstd_mult * params["log_std"][:n]
+        if a.std == "sched":  # host-set value (set_sched_std), no gradient
+            return jax.lax.stop_gradient(params["log_std"][:n])
+        return jnp.full((n,), LOG_STD)
+
+    def sched_std(env_steps):
+        f = min(1.0, env_steps / a.std_anneal_steps)
+        return a.std_start + f * (a.std_end - a.std_start)
 
     def logprob(act, mean, ls, live):
         return jnp.where(live, -0.5 * ((act - mean) / jnp.exp(ls)) ** 2 - 0.5 * jnp.log(2 * jnp.pi) - ls, 0.0).sum(-1)
@@ -406,6 +419,8 @@ def main():
     for it in range(start_iter, n_run):
         ti = time.time()
         opt[1].hyperparams["learning_rate"] = jnp.asarray(lr_at(it, nr_iters, a))
+        if a.std == "sched":
+            params = {**params, "log_std": jnp.full_like(params["log_std"], math.log(sched_std(it * batch)))}
         flats, stats = [None] * R, {}
         for g, fn in zip(groups, rollouts):
             key, k = jax.random.split(key)
