@@ -88,6 +88,9 @@ def parse():
                    help="fixed = ModuMorph default (0.9); learn = ModuMorph MODEL.ACTION_STD_FIXED False (per-action-slot log-std "
                         "parameter, init 0 -> std 1)")
     p.add_argument("--lr_policy", default="cosine", choices=["cosine", "constant"], help="ModuMorph PPO.LR_POLICY")
+    p.add_argument("--kl_std_scale_cap", type=float, default=0.0,
+                   help="--std sched: KL stop threshold x min(cap, (std_start / std_now)^2) so the stop limits the mean-action move "
+                        "in absolute units as the std shrinks (KL of a Gaussian mean shift ~ dmu^2 / std^2); 0 = off")
     p.add_argument("--kl_coef", type=float, default=5.0, help="ModuMorph PPO.KL_TARGET_COEF (stop at coef * 0.01); <=0 disables")
     p.add_argument("--fast", type=int, default=0,
                    help="1 = speed-only rollout (same maths up to float rounding): robots grouped by limb count, ONE policy forward per "
@@ -431,6 +434,9 @@ def main():
         data, ev = prep(flats)
         jax.block_until_ready(data); t_r = time.time()
         mets, steps, stopped = [], 0, None
+        kl_thr = a.kl_coef * 0.01
+        if a.std == "sched" and a.kl_std_scale_cap > 0:
+            kl_thr *= min(a.kl_std_scale_cap, (a.std_start / sched_std(it * batch)) ** 2)
         for ep in range(a.epochs):
             key, k = jax.random.split(key)
             perm = jax.random.permutation(k, batch)
@@ -440,14 +446,14 @@ def main():
                 if os.environ.get("MM_DEBUG_KL") == "1":
                     print(json.dumps({"dbg_iter": it + 1, "epoch": ep + 1, "mb": j + 1, "kl_before_step": float(m["approx_kl"]),
                                       "grad_norm": float(m["policy_grad_norm"])}), flush=True)
-                if a.kl_coef > 0 and float(m["approx_kl"]) > a.kl_coef * 0.01:
+                if a.kl_coef > 0 and float(m["approx_kl"]) > kl_thr:
                     stopped = (ep + 1, j + 1); mets.append(m); break
                 params, opt = new_params, new_opt; mets.append(m); steps += 1
             if stopped:
                 break
         met = {k_: float(np.mean([float(m[k_]) for m in mets])) for k_ in mets[0]}
         met.update({"explained_var": float(ev), "std": float(jnp.exp(lstd(params, mmt.L_PAD * MM.J_SLOTS)).mean()), "mb_steps": steps, "kl_stop": 0 if stopped is None else 1,
-                    "lr": lr_at(it, nr_iters, a), "time/rollout_s": t_r - ti, "time/update_s": time.time() - t_r,
+                    "lr": lr_at(it, nr_iters, a), "kl_thr": kl_thr, "time/rollout_s": t_r - ti, "time/update_s": time.time() - t_r,
                     "ret_rms_std": float(jnp.sqrt(ret_rms["var"]))})
         dt = time.time() - ti
         if it == start_iter:
