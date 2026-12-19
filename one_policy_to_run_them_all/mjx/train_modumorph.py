@@ -88,6 +88,9 @@ def parse():
                    help="fixed = ModuMorph default (0.9); learn = ModuMorph MODEL.ACTION_STD_FIXED False (per-action-slot log-std "
                         "parameter, init 0 -> std 1)")
     p.add_argument("--lr_policy", default="cosine", choices=["cosine", "constant"], help="ModuMorph PPO.LR_POLICY")
+    p.add_argument("--lr_std_scale", type=int, default=0,
+                   help="--std sched: lr x (std_now / std_start), so one Adam step moves the policy by a ~constant KL as the std shrinks "
+                        "(KL of a mean shift ~ dmu^2 / std^2; a fixed lr at std 0.1 gave KL ~14 per step and a collapse, probe B7)")
     p.add_argument("--kl_std_scale_cap", type=float, default=0.0,
                    help="--std sched: KL stop threshold x min(cap, (std_start / std_now)^2) so the stop limits the mean-action move "
                         "in absolute units as the std shrinks (KL of a Gaussian mean shift ~ dmu^2 / std^2); 0 = off")
@@ -421,7 +424,8 @@ def main():
     n_run = a.bench_iters if a.bench_iters > 0 else nr_iters
     for it in range(start_iter, n_run):
         ti = time.time()
-        opt[1].hyperparams["learning_rate"] = jnp.asarray(lr_at(it, nr_iters, a))
+        lr_now = lr_at(it, nr_iters, a) * ((sched_std(it * batch) / a.std_start) if (a.std == "sched" and a.lr_std_scale) else 1.0)
+        opt[1].hyperparams["learning_rate"] = jnp.asarray(lr_now)
         if a.std == "sched":
             params = {**params, "log_std": jnp.full_like(params["log_std"], math.log(sched_std(it * batch)))}
         flats, stats = [None] * R, {}
@@ -453,7 +457,7 @@ def main():
                 break
         met = {k_: float(np.mean([float(m[k_]) for m in mets])) for k_ in mets[0]}
         met.update({"explained_var": float(ev), "std": float(jnp.exp(lstd(params, mmt.L_PAD * MM.J_SLOTS)).mean()), "mb_steps": steps, "kl_stop": 0 if stopped is None else 1,
-                    "lr": lr_at(it, nr_iters, a), "kl_thr": kl_thr, "time/rollout_s": t_r - ti, "time/update_s": time.time() - t_r,
+                    "lr": lr_now, "kl_thr": kl_thr, "time/rollout_s": t_r - ti, "time/update_s": time.time() - t_r,
                     "ret_rms_std": float(jnp.sqrt(ret_rms["var"]))})
         dt = time.time() - ti
         if it == start_iter:
