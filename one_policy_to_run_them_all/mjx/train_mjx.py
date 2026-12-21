@@ -33,6 +33,7 @@ import sys
 from one_policy_to_run_them_all.mjx.robot_spec import load_spec, TRAIN_16, EVAL_4
 from one_policy_to_run_them_all.mjx.mjx_env import MJXRobotEnv, WARP_FFI_CONFIG
 from one_policy_to_run_them_all.mjx.wandb_logger import WandbLogger, build_config, REWARD_TERMS
+from one_policy_to_run_them_all.context import limb_context as lc
 
 PPO_DIR = Path(__file__).resolve().parents[1] / "algorithms" / "uni_ppo" / "ppo"
 
@@ -101,6 +102,15 @@ def parse():
                    help="@file or comma list: evaluated once on the final policy (same protocol as --eval_robots), written to "
                         "<out>/final_eval.json before DONE (grouped path)")
     p.add_argument("--train_set", default="", help="wandb urma.train_set (campaign tag, e.g. urma16+unimal100)")
+    # campaign 14 (VME regularisation; both default OFF = campaign 6 exactly)
+    p.add_argument("--latent_noise_std", type=float, default=0.0,
+                   help=">0 (latent arms): TRAINING rollouts add iid N(0, std^2) to the latent (LAT) columns of the joint "
+                        "descriptions, resampled every env step per world and per limb; the noisy description is what the "
+                        "policy and critic see, is stored, and is used in the PPO update (the bootstrap value of final_obs gets "
+                        "its own independent draw). Evaluation (periodic + final) uses the clean latent. 0 = off")
+    p.add_argument("--latent_critic_only", action="store_true",
+                   help="latent arms: the POLICY gets only the 23 STOCK joint-description columns (= the urma arm's token, "
+                        "bitwise), the CRITIC gets the full arm description (STOCK | latent | body_parent)")
     return p.parse_args()
 
 
@@ -170,7 +180,42 @@ def main():
     (out / f"config-{os.environ.get('SLURM_JOB_ID', 'local')}.json").write_text(json.dumps(cfg, indent=1))
     wcfg = build_config(a, robots, eval_robots, deviations, WARP_FFI_CONFIG, jax.devices()[0].device_kind, steps_per_iter,
                         nr_iters, Path(__file__).resolve().parents[2], out.name)
+    # ---- campaign 14 VME regularisation (--latent_noise_std / --latent_critic_only); both off = campaign 6 code path
+    NOISE = a.latent_noise_std > 0
+    PJD = None  # policy joint-description width (None = full description)
+    LAT_S = LAT_E = None
+    VREG_CHECK = os.environ.get("URMA_VME_REG_CHECK", "0") == "1"  # smoke diagnostics only (extra logged stats)
+    if NOISE or a.latent_critic_only:
+        assert lc.is_latent_arm(a.context_arm), "--latent_noise_std / --latent_critic_only need a latent context arm"
+        for e in envs + eval_envs:
+            assert e.layout.columns == lc.stock_layout().columns + e.extras_layout.columns, e.spec.name
+            assert {b for b, *_ in e.extras_layout.columns} == {"LAT", "P"}, (e.spec.name, e.extras_layout.columns)
+            assert lc.FOOT_LAYOUT.width == e.ctx_feet.shape[-1] + 7 and "LAT" not in {b for b, *_ in lc.FOOT_LAYOUT.columns}
+        latc = envs[0].extras_layout.block_columns("LAT")
+        assert all(np.array_equal(e.extras_layout.block_columns("LAT"), latc) for e in envs + eval_envs)
+        LAT_S, LAT_E = int(latc[0]), int(latc[-1]) + 1
+        assert np.array_equal(latc, np.arange(LAT_S, LAT_E)) and LAT_S == lc.STOCK_WIDTH
+        if a.latent_critic_only:
+            PJD = lc.STOCK_WIDTH  # columns [0, 23) = STOCK prefix, identical to the urma arm's joint token
+        vreg = {"latent_noise_std": a.latent_noise_std, "latent_critic_only": bool(a.latent_critic_only),
+                "lat_columns": [LAT_S, LAT_E], "policy_jd_width": PJD or envs[0].layout.width,
+                "critic_jd_width": envs[0].layout.width}
+        print(json.dumps({"vme_reg": vreg}), flush=True)
+        wcfg["urma"]["vme_reg"] = vreg
+        wcfg["meta"]["tags"] = wcfg["meta"]["tags"] + (["latent_critic_only"] if a.latent_critic_only else []) + (
+            [f"latent_noise_std={a.latent_noise_std:g}"] if NOISE else [])
     wlog = WandbLogger(out, wcfg, out.name, robots, eval_robots) if a.bench_iters == 0 and not a.debug_finite else None
+
+    def noisy(o, k):
+        """Training-only latent noise: N(0, latent_noise_std^2) added to the LAT columns of the joint description."""
+        jd = o["jd"]
+        z = jax.random.normal(k, jd.shape[:-1] + (LAT_E - LAT_S,), jd.dtype)
+        return dict(o, jd=jd.at[..., LAT_S:LAT_E].add(a.latent_noise_std * z))
+
+    def vreg_diag(o, clean):  # smoke diagnostics (URMA_VME_REG_CHECK=1): what the noise changed
+        d = o["jd"] - clean["jd"]
+        return {"vreg_lat_ms": (d[..., LAT_S:LAT_E] ** 2).mean(axis=(-1, -2)),
+                "vreg_nonlat_maxabs": jnp.concatenate([jnp.abs(d[..., :LAT_S]), jnp.abs(d[..., LAT_E:])], -1).max(axis=(-1, -2))}
 
     policy = Policy(1.0, 1.0, 0.015, 1e-8, 10.0, 1e-8, 2.0)
     critic = Critic(1.0, 0.015, 1e-8)
@@ -184,7 +229,7 @@ def main():
     t0 = time.time()
     states = [jax.jit(partial(e.batch_reset, nr_envs=n_))(k) for e, k, n_ in zip(envs, ke, Ns)]
     o0 = states[0].obs
-    pparams = policy.init(kp, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gp"][:2])
+    pparams = policy.init(kp, o0["jd"][:2] if PJD is None else o0["jd"][:2, ..., :PJD], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gp"][:2])
     cparams = critic.init(kc, o0["jd"][:2], o0["js"][:2], o0["fd"][:2], o0["fs"][:2], o0["gc"][:2])
     tx = lambda: optax.chain(optax.clip_by_global_norm(a.max_grad_norm), optax.inject_hyperparams(optax.adam)(learning_rate=lr_schedule))
     pstate = TrainState.create(apply_fn=policy.apply, params=pparams, tx=tx())
@@ -207,7 +252,8 @@ def main():
         print(f"resumed from iter {start_iter}", flush=True)
 
     def pol(params, o):
-        return policy.apply(params, o["jd"], o["js"], o["fd"], o["fs"], o["gp"])
+        jd = o["jd"] if PJD is None else o["jd"][..., :PJD]  # --latent_critic_only: STOCK columns only
+        return policy.apply(params, jd, o["js"], o["fd"], o["fs"], o["gp"])
 
     def val(params, o):
         return critic.apply(params, o["jd"], o["js"], o["fd"], o["fs"], o["gc"]).squeeze(-1)
@@ -219,13 +265,15 @@ def main():
             for i, e in enumerate(envs):
                 key, k = jax.random.split(key)
                 o = states[i].obs
+                if NOISE:
+                    o = noisy(o, jax.random.fold_in(k, 1))
                 mean, logstd = pol(pstate.params, o)
                 std = jnp.exp(logstd)
                 act = mean + std * jax.random.normal(k, mean.shape)
                 logp = (-0.5 * ((act - mean) / std) ** 2 - 0.5 * jnp.log(2.0 * jnp.pi) - logstd).sum(-1)
                 v = val(cstate.params, o)
                 s2, info = e.batch_step(states[i], act)
-                nv = val(cstate.params, info["final_obs"])
+                nv = val(cstate.params, noisy(info["final_obs"], jax.random.fold_in(k, 2)) if NOISE else info["final_obs"])
                 new_states.append(s2)
                 # logging only: per-episode sums of each reward term (accumulated across iterations in racc)
                 acc = racc[i] + info["reward_terms"]
@@ -371,6 +419,8 @@ def main():
             **{k: tr[k].max() for k in ("nacon_frac", "nefc_max") if k in tr},
             **{f"term_{t}": jnp.where(cnt > 0, tr["ep_terms"][..., j].sum() / jnp.maximum(cnt, 1), jnp.nan)
                for j, t in enumerate(REWARD_TERMS)},
+            **({"vreg_lat_rms": jnp.sqrt(tr["vreg_lat_ms"].mean()), "vreg_nonlat_maxabs": tr["vreg_nonlat_maxabs"].max()}
+               if "vreg_lat_ms" in tr else {}),
         }
 
     def make_group(idx):
@@ -383,13 +433,15 @@ def main():
                 for i, e in enumerate(genvs):
                     key, k = jax.random.split(key)
                     o = states[i].obs
+                    if NOISE:  # training rollouts only (eval uses s.obs = clean latent)
+                        o = noisy(o, jax.random.fold_in(k, 1))
                     mean, logstd = pol(pparams, o)
                     std = jnp.exp(logstd)
                     act = mean + std * jax.random.normal(k, mean.shape)
                     logp = (-0.5 * ((act - mean) / std) ** 2 - 0.5 * jnp.log(2.0 * jnp.pi) - logstd).sum(-1)
                     v = val(cparams, o)
                     s2, info = e.batch_step(states[i], act)
-                    nv = val(cparams, info["final_obs"])
+                    nv = val(cparams, noisy(info["final_obs"], jax.random.fold_in(k, 2)) if NOISE else info["final_obs"])
                     new_states.append(s2)
                     acc = racc[i] + info["reward_terms"]
                     dn_ = info["done"][:, None]
@@ -399,7 +451,8 @@ def main():
                                       ep_ret=info["episode_return"], ep_len=info["episode_length"],
                                       eps_track=info["eps_track_perf_perc"], track_err=info["track_err_sq"],
                                       unstable=info["sim_unstable"].astype(jnp.float32), ep_terms=jnp.where(dn_, acc, 0.0),
-                                      **{k: info[k].astype(jnp.float32) for k in info if k.startswith("ovf_") or k in ("nacon_frac", "nefc_max")}))
+                                      **{k: info[k].astype(jnp.float32) for k in info if k.startswith("ovf_") or k in ("nacon_frac", "nefc_max")},
+                                      **(vreg_diag(o, states[i].obs) if VREG_CHECK and LAT_S is not None else {})))
                 return (new_states, key, new_racc), trans
             (states, key, racc), traj = jax.lax.scan(body, (states, key, racc), None, length=T)
             flat, stats = [], {}
@@ -522,6 +575,8 @@ def main():
                     cnt = jnp.maximum(seen.sum(), 1)
                     st[r] = {"ep_return": (ret * seen).sum() / cnt, "ep_length": (ln * seen).sum() / cnt,
                              "eps_track_perf": (trk * seen).sum() / cnt, "episodes": seen.sum()}
+                    if VREG_CHECK and LAT_S is not None:  # smoke diagnostics: eval sees the clean latent file
+                        st[r]["lat_dev"] = jnp.abs(s.obs["jd"][..., LAT_S:LAT_E] - jnp.asarray(e.latents, jnp.float32)).max()
                 return st
             return jax.jit(evaluate_g)
 
